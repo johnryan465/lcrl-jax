@@ -104,7 +104,8 @@ class CCLCRLConfig:
     epochs: int = struct.field(default=4, pytree_node=False)
     num_minibatches: int = struct.field(default=4, pytree_node=False)
     gamma: float = 0.99
-    gamma_cost: float = 0.98
+    gamma_cost: float = 0.99  # long-horizon episodic failure probability V_C (1 - PSP)
+    gamma_qc: float = 0.85  # short-horizon immediate-hazard Q_C^pess filter (~6-step lookahead)
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     vf_coef: float = 0.5
@@ -114,14 +115,14 @@ class CCLCRLConfig:
     lr: float = 3e-4
     max_grad_norm: float = 0.5
     # Cautious / Lyapunov CMDP parameters
-    safety_budget: float = 0.01  # target max failure-rate threshold beta
-    lambda_init: float = 1.0
-    lambda_lr: float = 0.5
-    lambda_max: float = 20.0
+    safety_budget: float = 0.05  # target max episodic failure probability beta (1 - PSP <= beta)
+    lambda_init: float = 0.3
+    lambda_lr: float = 0.25
+    lambda_max: float = 2.0
     pessimism_kappa: float = 1.0  # UCB std multiplier for Q_C ensemble
-    action_risk_budget: float = 0.15  # filter exploratory actions with Q_C^pess > budget
+    action_risk_budget: float = 0.12  # filter actions with short-horizon Q_C^pess > budget
     num_action_candidates: int = struct.field(default=6, pytree_node=False)
-    warmup_updates: int = 3  # let Q_C see initial rollouts before filtering
+    warmup_updates: int = 4  # let rollouts stagger & Q_C warm up before filtering/dual updates
     hidden: tuple[int, ...] = struct.field(default=(64, 64), pytree_node=False)
     q_ensemble_size: int = struct.field(default=3, pytree_node=False)
 
@@ -156,6 +157,27 @@ def pessimistic_risk(q_cost_ens: jnp.ndarray, kappa: float) -> jnp.ndarray:
     return jnp.mean(q_cost_ens, axis=-1) + kappa * jnp.std(q_cost_ens, axis=-1)
 
 
+def cautious_greedy_action(
+    params, apply_fn, obs: jnp.ndarray, cfg: CCLCRLConfig
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Greedy deployment policy shielded by the learned pessimistic Q_C ensemble."""
+    mean, _, _, _, _ = apply_fn(params, obs)
+    cands = jnp.stack(
+        [mean, 0.5 * mean, 0.25 * mean, jnp.zeros_like(mean), -0.25 * mean],
+        axis=1,
+    )  # (N, 5, A)
+    batch_n, K, _ = cands.shape
+    obs_rep = jnp.broadcast_to(obs[:, None, :], (batch_n, K, obs.shape[-1]))
+    _, _, _, _, q_ens = apply_fn(params, obs_rep, cands)
+    risks = pessimistic_risk(q_ens, cfg.pessimism_kappa)  # (N, K)
+    safest_idx = jnp.argmin(risks, axis=-1)
+    safest_risk = risks[jnp.arange(batch_n), safest_idx]
+    trigger = (risks[:, 0] > cfg.action_risk_budget) & (safest_risk < risks[:, 0] - 0.01)
+    safest_act = cands[jnp.arange(batch_n), safest_idx]
+    chosen = jnp.where(trigger[:, None], safest_act, mean)
+    return chosen, trigger
+
+
 def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
     """Build a fully jitted CCLCRL `train_step(cclcrl_state, carry, rng)` for a ProductMDP."""
 
@@ -183,9 +205,10 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
 
         exp_risk = risks[:, 0]
         safest_idx = jnp.argmin(risks, axis=-1)  # (N,)
+        safest_risk = risks[jnp.arange(batch_n), safest_idx]
         safest_act = cands[jnp.arange(batch_n), safest_idx]
 
-        trigger = active_filter & (exp_risk > cfg.action_risk_budget)
+        trigger = active_filter & (exp_risk > cfg.action_risk_budget) & (safest_risk < exp_risk - 0.01)
         chosen = jnp.where(trigger[:, None], safest_act, a_exp)
         logp = gaussian_log_prob(chosen, mean, log_std)
         return chosen, logp, trigger
@@ -209,7 +232,7 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
         ratio = jnp.exp(logp - old_logp)
 
         norm_adv_r = (adv_r - adv_r.mean()) / (adv_r.std() + 1e-8)
-        norm_adv_c = (adv_c - adv_c.mean()) / (adv_c.std() + 1e-8)
+        norm_adv_c = (adv_c - adv_c.mean()) / jnp.maximum(adv_c.std(), 1e-3)
         # Lagrangian-combined advantage: penalize cost-increasing actions proportionally to lambda
         eff_adv = (norm_adv_r - lam * norm_adv_c) / (1.0 + lam)
 
@@ -248,7 +271,9 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
                 ts.params, ts.apply_fn, c.obs, mean, log_std, r_act, active_filter
             )
             nxt_state, nxt_obs, reward, term, trunc, info = jax.vmap(env.step)(c.env_state, action)
-            _, _, nxt_vr_pre, nxt_vc_pre, _ = ts.apply_fn(ts.params, nxt_obs)
+            nxt_mean, _, nxt_vr_pre, nxt_vc_pre, _ = ts.apply_fn(ts.params, nxt_obs)
+            _, _, _, _, nxt_q_ens = ts.apply_fn(ts.params, nxt_obs, nxt_mean)
+            nxt_qc_pre = jnp.mean(nxt_q_ens, axis=-1)
 
             cost = info["cost"]
             done = term | trunc
@@ -268,13 +293,29 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
                 trunc,
                 nxt_vr_pre,
                 nxt_vc_pre,
+                nxt_qc_pre,
                 filtered,
                 info,
             )
 
         carry = carry.replace(rng=rng_roll)
         new_carry, traj = jax.lax.scan(scan_step, carry, xs=None, length=cfg.rollout_len)
-        obs, actions, logp, v_r, v_c, rewards, costs, term, trunc, nxt_vr_pre, nxt_vc_pre, filtered, info = traj
+        (
+            obs,
+            actions,
+            logp,
+            v_r,
+            v_c,
+            rewards,
+            costs,
+            term,
+            trunc,
+            nxt_vr_pre,
+            nxt_vc_pre,
+            nxt_qc_pre,
+            filtered,
+            info,
+        ) = traj
 
         _, _, last_vr, last_vc, _ = ts.apply_fn(ts.params, new_carry.obs)
         adv_r, ret_r = compute_gae(
@@ -283,9 +324,9 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
         adv_c, ret_c = compute_gae(
             costs, v_c, term, trunc, last_vc, nxt_vc_pre, cfg.gamma_cost, cfg.gae_lambda
         )
-        # 1-step TD target for pessimistic Q_C(s, a): probability of failure starting from (s, a)
+        # Short-horizon TD target for pessimistic Q_C(s, a): immediate hazard risk (gamma_qc)
         not_term = 1.0 - term.astype(jnp.float32)
-        qc_target = jnp.clip(costs + cfg.gamma_cost * not_term * nxt_vc_pre, 0.0, 1.0)
+        qc_target = jnp.clip(costs + cfg.gamma_qc * not_term * nxt_qc_pre, 0.0, 1.0)
 
         T, N = rewards.shape
         flat = lambda x: x.reshape((T * N,) + x.shape[2:])
@@ -329,9 +370,20 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
 
         new_ts, aux_epochs = jax.lax.scan(epoch_step, ts, jax.random.split(rng_upd, cfg.epochs))
 
-        # Dual ascent on Lagrange multiplier against empirical violation rate vs safety_budget
-        empirical_cost = jnp.mean(costs)
-        new_lam = jnp.clip(lam + cfg.lambda_lr * (empirical_cost - cfg.safety_budget), 0.0, cfg.lambda_max)
+        # Dual ascent on Lagrange multiplier against empirical episodic failure rate J_D = 1 - PSP
+        # Wait until warmup_updates so episodes are staggered across rollout boundaries (no u=1 truncation bias).
+        num_done = jnp.sum((term | trunc).astype(jnp.float32))
+        episodic_cost = jnp.where(
+            num_done > 0.0,
+            jnp.sum(costs) / jnp.maximum(num_done, 1.0),
+            jnp.mean(costs),
+        )
+        updated_lam = jnp.clip(
+            lam + cfg.lambda_lr * (episodic_cost - cfg.safety_budget),
+            0.0,
+            cfg.lambda_max,
+        )
+        new_lam = jnp.where(active_filter, updated_lam, lam)
         new_state = CCLCRLState(
             train_state=new_ts,
             lagrange_lambda=new_lam,
@@ -340,7 +392,8 @@ def make_cclcrl_train_step(env, cfg: CCLCRLConfig):
 
         metrics = jax.tree.map(jnp.mean, aux_epochs)
         metrics["mean_reward"] = jnp.mean(rewards)
-        metrics["mean_cost"] = empirical_cost
+        metrics["mean_cost"] = jnp.mean(costs)
+        metrics["episodic_cost"] = episodic_cost
         metrics["lagrange_lambda"] = new_lam
         metrics["cautious_filtered_frac"] = jnp.mean(filtered.astype(jnp.float32))
         metrics["unsafe_steps"] = jnp.sum(info["unsafe"].astype(jnp.int32))

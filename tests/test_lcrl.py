@@ -13,7 +13,13 @@ from lcrljax.automata.ldba import (
     build_safety_and_goal_ldba,
     build_safety_only_ldba,
 )
-from lcrljax.cautious.cclcrl import CCLCRLConfig, init_cclcrl_carry, make_cclcrl_state, make_cclcrl_train_step
+from lcrljax.cautious.cclcrl import (
+    CCLCRLConfig,
+    cautious_greedy_action,
+    init_cclcrl_carry,
+    make_cclcrl_state,
+    make_cclcrl_train_step,
+)
 from lcrljax.env.lcrl_env import ProductMDP, ProductMDPConfig
 from lcrljax.logic.ltl import Always, Eventually, LAnd, LNot, LOr, LinearTemporalLogic, Var
 from lcrljax.models.ppo import PPOConfig, compute_gae, init_carry, make_ppo_train_step, make_train_state
@@ -173,4 +179,14 @@ def test_product_mdp_augments_observation_and_runs_ppo_and_cclcrl():
         assert jnp.isfinite(cc_metrics["mean_reward"])
         assert jnp.isfinite(cc_metrics["vc_loss"])
         assert jnp.isfinite(cc_metrics["qc_loss"])
+        assert jnp.isfinite(cc_metrics["episodic_cost"])
         assert float(cc_metrics["lagrange_lambda"]) >= 0.0
+
+    # Verify cautious_greedy_action produces finite bounded actions and boolean filter flags
+    obs_batch = jnp.broadcast_to(obs[None, :], (4, env.obs_dim))
+    chosen, triggered = cautious_greedy_action(
+        cc_state.train_state.params, cc_state.train_state.apply_fn, obs_batch, cc_cfg
+    )
+    assert chosen.shape == (4, env.action_dim)
+    assert triggered.shape == (4,)
+    assert jnp.all(jnp.isfinite(chosen))
