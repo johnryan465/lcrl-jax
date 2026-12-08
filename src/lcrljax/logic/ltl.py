@@ -1,165 +1,188 @@
+"""Linear Temporal Logic (LTL) AST and parser (cleaned up from 2022 lcrl-jax).
+
+Fixes 2022 bugs:
+  - BoolMonOp now uses `.operand` consistently (previously `.arg` vs `.operand` mismatch).
+  - Multi-character atomic proposition names (e.g. `sun_safe`, `on_target`), not just 1 char.
+  - Supports full standard LTL operators: `!`, `X`, `F`, `G`, `U`, `&`, `|`, `->`, `True`, `False`.
+"""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Literal, Union
-from lcrljax.automata.ldba import LDBA
+from typing import Union
 
-from pyparsing import infixNotation, opAssoc, Keyword, Word, alphas, ParserElement
+from pyparsing import Keyword, ParserElement, Word, alphanums, alphas, infix_notation, opAssoc
 
-ParserElement.enablePackrat()
+ParserElement.enable_packrat()
 
 
-class BaseOperand:
-    def __init__(self, t):
-        self.label = t[0]
+@dataclass(frozen=True)
+class TrueOp:
+    def __str__(self) -> str:
+        return "True"
+
+
+@dataclass(frozen=True)
+class FalseOp:
+    def __str__(self) -> str:
+        return "False"
+
+
+@dataclass(frozen=True)
+class Var:
+    name: str
 
     def __str__(self) -> str:
-        return str(self.label)
+        return self.name
 
 
-class Variable(BaseOperand):
-    def __init__(self, t):
-        super().__init__(t)
-
-
-class TrueOperand(BaseOperand):
-    def __init__(self, t):
-        super().__init__(t)
-
-
-class BaseOperator:
-    symbol: str
-    pre: int
-    assoc: Union[Literal[opAssoc.LEFT], Literal[opAssoc.RIGHT]]
-
-
-class BoolMonOp(BaseOperator):
-    operand: "LTL"
-
-    def __init__(self, t):
-        self.arg = t[0][1]
+@dataclass(frozen=True)
+class LNot:
+    operand: LTLNode
 
     def __str__(self) -> str:
-        return self.symbol + str(self.arg)
+        return f"!{self.operand}"
 
 
-class BoolBinOp(BaseOperator):
-
-    def __init__(self, t):
-        self.args = t[0][0::2]
+@dataclass(frozen=True)
+class Next:
+    operand: LTLNode
 
     def __str__(self) -> str:
-        sep = " %s " % self.symbol
-        return "(" + sep.join(map(str, self.args)) + ")"
-
-    @property
-    def left(self):
-        return self.args[0]
-
-    @property
-    def right(self):
-        return self.args[1]
+        return f"X({self.operand})"
 
 
-class LNOT(BoolMonOp):
-    symbol = "!"
-    pre = 1
-    assoc = opAssoc.RIGHT
+@dataclass(frozen=True)
+class Eventually:
+    operand: LTLNode
+
+    def __str__(self) -> str:
+        return f"F({self.operand})"
 
 
-class Next(BoolMonOp):
-    symbol = "X"
-    pre = 1
-    assoc = opAssoc.RIGHT
+@dataclass(frozen=True)
+class Always:
+    operand: LTLNode
+
+    def __str__(self) -> str:
+        return f"G({self.operand})"
 
 
-class Until(BoolBinOp):
-    symbol = "U"
-    pre = 2
-    assoc = opAssoc.LEFT
+@dataclass(frozen=True)
+class LAnd:
+    left: LTLNode
+    right: LTLNode
+
+    def __str__(self) -> str:
+        return f"({self.left} & {self.right})"
 
 
-class LAND(BoolBinOp):
-    symbol = "&"
-    pre = 2
-    assoc = opAssoc.LEFT
+@dataclass(frozen=True)
+class LOr:
+    left: LTLNode
+    right: LTLNode
+
+    def __str__(self) -> str:
+        return f"({self.left} | {self.right})"
 
 
-class LOR(BoolBinOp):
-    symbol = "|"
-    pre = 2
-    assoc = opAssoc.LEFT
+@dataclass(frozen=True)
+class Implies:
+    left: LTLNode
+    right: LTLNode
+
+    def __str__(self) -> str:
+        return f"({self.left} -> {self.right})"
 
 
-# define keywords and simple infix notation grammar for boolean
-# expressions
-LTL = Union[TrueOperand, LAND, LNOT, Next, Until, Variable]
+@dataclass(frozen=True)
+class Until:
+    left: LTLNode
+    right: LTLNode
 
-OPS = [LNOT, Next, Until, LAND, LOR]
+    def __str__(self) -> str:
+        return f"({self.left} U {self.right})"
 
-TRUE = Keyword("True")
-TRUE.setParseAction(TrueOperand)
 
-VAR = Word(alphas, max=1)
-VAR.setParseAction(Variable)
+LTLNode = Union[TrueOp, FalseOp, Var, LNot, Next, Eventually, Always, LAnd, LOr, Implies, Until]
 
-boolOperand = TRUE | VAR
 
-# define expression, based on expression operand and
-# list of operations in precedence order
-boolExpr = infixNotation(boolOperand, [(Keyword(op.symbol), op.pre, op.assoc, op)
-                         for op in OPS]).setName("boolean_expression")
+def _make_unary(cls):
+    return lambda toks: cls(toks[0][1])
+
+
+def _make_binary_left(cls):
+    def action(toks):
+        items = toks[0][0::2]
+        node = items[0]
+        for nxt in items[1:]:
+            node = cls(node, nxt)
+        return node
+
+    return action
+
+
+def _make_binary_right(cls):
+    def action(toks):
+        items = toks[0][0::2]
+        node = items[-1]
+        for prev in reversed(items[:-1]):
+            node = cls(prev, node)
+        return node
+
+    return action
+
+
+_TRUE = Keyword("True").set_parse_action(lambda _: TrueOp())
+_FALSE = Keyword("False").set_parse_action(lambda _: FalseOp())
+_VAR = Word(alphas + "_", alphanums + "_").set_parse_action(lambda t: Var(t[0]))
+_ATOM = _TRUE | _FALSE | _VAR
+
+_EXPR = infix_notation(
+    _ATOM,
+    [
+        ("!", 1, opAssoc.RIGHT, _make_unary(LNot)),
+        (Keyword("X"), 1, opAssoc.RIGHT, _make_unary(Next)),
+        (Keyword("F"), 1, opAssoc.RIGHT, _make_unary(Eventually)),
+        (Keyword("G"), 1, opAssoc.RIGHT, _make_unary(Always)),
+        (Keyword("U"), 2, opAssoc.RIGHT, _make_binary_right(Until)),
+        ("&", 2, opAssoc.LEFT, _make_binary_left(LAnd)),
+        ("|", 2, opAssoc.LEFT, _make_binary_left(LOr)),
+        ("->", 2, opAssoc.RIGHT, _make_binary_right(Implies)),
+    ],
+)
 
 
 class LinearTemporalLogic:
-    def __init__(self, formula: LTL):
+    """Parsed LTL formula wrapper with atomic proposition introspection."""
+
+    def __init__(self, formula: LTLNode) -> None:
         self.formula = formula
 
     @classmethod
-    def from_file(cls, filename):
-        """
-        Reads a LTL formula from a file.
-        """
-        with open(filename, 'r') as f:
-            return cls.from_string(f.read())
+    def from_string(cls, text: str) -> LinearTemporalLogic:
+        parsed = _EXPR.parse_string(text, parse_all=True)[0]
+        return cls(parsed)
 
     @classmethod
-    def from_string(cls, string: str):
-        """
-        Reads a LTL formula from a string.
-        """
-        return cls(boolExpr.parseString(string)[0])
+    def from_file(cls, filename: str) -> LinearTemporalLogic:
+        with open(filename, "r", encoding="utf-8") as f:
+            return cls.from_string(f.read().strip())
 
-    def as_ldba(self) -> LDBA:
-        """
-        Returns an automata that accepts the LTL formula.
-        """
-        pass
+    def atoms(self) -> set[str]:
+        out: set[str] = set()
 
-    @classmethod
-    def _to_string(cls, formula: LTL) -> str:
-        """
-        Returns a string representation of the LTL formula.
-        """
-        if isinstance(formula, TrueOperand):
-            return "True"
-        elif isinstance(formula, LAND):
-            return "({} & {})".format(
-                LinearTemporalLogic._to_string(formula.left),
-                LinearTemporalLogic._to_string(formula.right))
-        elif isinstance(formula, LNOT):
-            return "!{}".format(LinearTemporalLogic._to_string(formula.operand))
-        elif isinstance(formula, Next):
-            return "X{}".format(LinearTemporalLogic._to_string(formula.operand))
-        elif isinstance(formula, Until):
-            return "({} U {})".format(
-                LinearTemporalLogic._to_string(formula.left),
-                LinearTemporalLogic._to_string(formula.right))
-        elif isinstance(formula, Variable):
-            return formula.label
+        def walk(node: LTLNode) -> None:
+            if isinstance(node, Var):
+                out.add(node.name)
+            elif isinstance(node, (LNot, Next, Eventually, Always)):
+                walk(node.operand)
+            elif isinstance(node, (LAnd, LOr, Implies, Until)):
+                walk(node.left)
+                walk(node.right)
+
+        walk(self.formula)
+        return out
 
     def __str__(self) -> str:
-        return LinearTemporalLogic._to_string(self.formula)
-
-
-if __name__ == "__main__":
-    ltl = LinearTemporalLogic.from_file("1.txt")
-    print(ltl)
+        return str(self.formula)

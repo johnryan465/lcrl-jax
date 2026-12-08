@@ -1,106 +1,133 @@
-from functools import partial
-from typing import Any, Dict, List, Tuple
-from bsuite.environments.base import Environment
+"""Product MDP environment wrapper for Logically Constrained RL (pure JAX).
 
-from lcrljax.automata.ldba import LDBA, JaxLDBA
-import dm_env
-from dm_env import TimeStep
+Wraps any functional JAX environment with a `JaxLDBA` and labeling function `label_fn(info)`
+to form the product MDP M x B:
+  - Product state: (env_state, q, frontier, violated)
+  - Product observation: concat([base_obs, one_hot(q), frontier])
+  - Reward: LCRL accepting-frontier reward (+ optional task-reward shaping)
+  - Safety cost: 1.0 on constraint violation (sink transition), 0.0 otherwise (for CCLCRL)
+  - Distinguishes `terminated` (entered LDBA sink) from `truncated` (episode horizon reached)
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
 import jax
-from brax.envs import env
-import jumpy as jp
-from dm_env import specs
-import brax
+import jax.numpy as jnp
+from flax import struct
+
+from lcrljax.automata.ldba import JaxLDBA
 
 
-class LCRLEnv(env.Env):
-    """
-    This is an environment which implements some of the constructions
-    we need for the LCRL algorithm.
+@struct.dataclass
+class ProductMDPConfig:
+    accept_reward: float = 1.0  # LCRL reward for visiting the active accepting frontier
+    sink_penalty: float = 1.0  # penalty when entering an LDBA violation sink state
+    task_reward_weight: float = 0.25  # dense task shaping weight (0.0 = pure sparse LCRL)
+    terminate_on_sink: bool = struct.field(default=True, pytree_node=False)
 
-    This environment can wrap another environment, and will hide much of the
-    complexity of the LCRL algorithm.
 
-    The underlying environment doesn't have an understanding of the
-    automata states so we need to wrap it.
+@struct.dataclass
+class ProductState:
+    env_state: Any
+    q: jnp.ndarray  # int32 scalar automaton state
+    frontier: jnp.ndarray  # (Q,) bool accepting frontier
+    violated: jnp.ndarray  # bool: whether safety has been violated at any step in episode
 
-    We have 2 subsets of actions, one for the base environment and one for the epsilon transitions.
 
-    The base environment has a fixed set of actions, and the epsilon actions contain one for each state
-    which has an epsilon transition to it.
+def safety_goal_label_fn(info: dict[str, jnp.ndarray]) -> jnp.ndarray:
+    """Default 2-bit labeling function L(s) -> {0,1,2,3} for `build_safety_and_goal_ldba`."""
+    unsafe = info["unsafe"].astype(jnp.int32)
+    on_target = info["on_target"].astype(jnp.int32)
+    return 2 * unsafe + on_target
 
-    If this action is chosen, the environment will take the epsilon transition if it is valid.
-    """
 
-    def __init__(self, automata: JaxLDBA, base_env: env.Env):
-        self.automata = automata
-        self.frontier = automata.initial_frontier
-        self.base_env = base_env
-        self.automata_state = automata.initial_state()
-        self.num_actions = self.base_env.action_size
-        self.epsilon_transitions: Dict[int, int] = {}
+class ProductMDP:
+    """Functional JAX wrapper turning (base_env, ldba, label_fn) into an LCRL product MDP."""
 
-    @partial(jax.jit, static_argnums=(0,))
-    def modify_reward(self, state: env.State) -> env.State:
-        q_prime = state.info["automata_state"]
-        frontier = state.info["frontier"]
-        # print(frontier)
-        # print(q_prime)
-        reward = frontier[q_prime].astype(jp.float32)
-        frontier = self.automata.accepting_frontier_function(q_prime, frontier)
-        return state.replace(reward=reward, info=dict(state.info, **{"frontier": frontier}))  # type: ignore
+    def __init__(
+        self,
+        reset_fn: Callable[[jax.Array], tuple[Any, jnp.ndarray]],
+        step_fn: Callable[[Any, jnp.ndarray], tuple[Any, jnp.ndarray, jnp.ndarray, jnp.ndarray, dict]],
+        base_obs_dim: int,
+        action_dim: int,
+        ldba: JaxLDBA,
+        label_fn: Callable[[dict[str, jnp.ndarray]], jnp.ndarray] = safety_goal_label_fn,
+        cfg: ProductMDPConfig = ProductMDPConfig(),
+    ) -> None:
+        self._reset_fn = reset_fn
+        self._step_fn = step_fn
+        self.base_obs_dim = base_obs_dim
+        self.action_dim = action_dim
+        self.ldba = ldba
+        self.label_fn = label_fn
+        self.cfg = cfg
 
-    @partial(jax.jit, static_argnums=(0,))
-    def add_automata_state(self, state: env.State, automata_state: jp.ndarray) -> env.State:
-        return state.replace(info=dict(state.info, **{"automata_state": automata_state}))  # type: ignore
+    @property
+    def obs_dim(self) -> int:
+        return self.base_obs_dim + 2 * self.ldba.num_states
 
-    @partial(jax.jit, static_argnums=(0,))
-    def add_frontier(self, state: env.State, frontier: jp.ndarray) -> env.State:
-        return state.replace(info=dict(state.info, **{"frontier": frontier}))  # type: ignore
+    def _augment_obs(self, base_obs: jnp.ndarray, q: jnp.ndarray, frontier: jnp.ndarray) -> jnp.ndarray:
+        q_onehot = jax.nn.one_hot(q, self.ldba.num_states, dtype=base_obs.dtype)
+        return jnp.concatenate([base_obs, q_onehot, frontier.astype(base_obs.dtype)], axis=-1)
 
-    @partial(jax.jit, static_argnums=(0,))
-    def reset(self, rng: jp.ndarray) -> env.State:
-        """Returns a `timestep` namedtuple as per the regular `reset()` method."""
-        frontier = self.automata.initial_frontier
-        automata_state = self.automata.initial_state()
-        state = self.base_env.reset(rng)
+    def reset(self, rng: jax.Array) -> tuple[ProductState, jnp.ndarray]:
+        env_state, base_obs = self._reset_fn(rng)
+        q = jnp.array(self.ldba.initial_state, dtype=jnp.int32)
+        frontier = self.ldba.initial_frontier
+        pstate = ProductState(
+            env_state=env_state,
+            q=q,
+            frontier=frontier,
+            violated=jnp.array(False),
+        )
+        return pstate, self._augment_obs(base_obs, q, frontier)
 
-        return self.modify_reward(self.add_frontier(self.add_automata_state(state, automata_state), frontier))
+    def step(
+        self, pstate: ProductState, action: jnp.ndarray
+    ) -> tuple[ProductState, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
+        """Step product MDP.
 
-    @partial(jax.jit, static_argnums=(0,))
-    def step(self, state: env.State, action: jp.ndarray) -> env.State:
-        """Returns a `timestep` namedtuple as per the regular `step()` method."""
-        automata_state = state.info["automata_state"]
-        next_automata_state = self.automata.step(automata_state, action - self.num_actions)
+        Returns:
+            (next_pstate, obs, reward, terminated, truncated, info)
+            - `terminated`: True iff the agent entered an LDBA sink state (when terminate_on_sink=True).
+            - `truncated`:  True iff the base environment reached its time horizon without terminating.
+            - `info["cost"]`: 1.0 on constraint violation, 0.0 otherwise (CMDP / CCLCRL signal).
+        """
+        next_env_state, base_obs, base_reward, env_done, base_info = self._step_fn(pstate.env_state, action)
+        label = self.label_fn(base_info)
+        q_next = self.ldba.step(pstate.q, label)
+        hit_frontier, new_frontier = self.ldba.accepting_frontier_update(q_next, pstate.frontier)
 
-        def true_fn(x):
-            return x
+        in_sink = self.ldba.is_sink(q_next)
+        entered_sink = in_sink & (~self.ldba.is_sink(pstate.q))
+        violated = pstate.violated | in_sink
 
-        def false_fn(x):
-            print(x, action)
-            return self.base_env.step(x, action)
-        print(action)
-        print(self.num_actions)
-        print(jax.numpy.greater_equal(action, self.num_actions).shape)
-        state = jax.lax.cond(
-            jax.numpy.greater_equal(action, self.num_actions),
-            true_fn, false_fn, state)
-        return self.modify_reward(self.add_automata_state(state, next_automata_state))
+        task_r = base_info.get("task_reward", base_reward)
+        reward = (
+            self.cfg.accept_reward * hit_frontier.astype(jnp.float32)
+            - self.cfg.sink_penalty * entered_sink.astype(jnp.float32)
+            + self.cfg.task_reward_weight * task_r
+        )
 
-    @ property
-    def observation_size(self) -> int:
-        """The size of the observation vector returned in step and reset."""
-        return self.base_env.observation_size
+        terminated = in_sink if self.cfg.terminate_on_sink else jnp.array(False)
+        truncated = env_done & (~terminated)
 
-    @ property
-    def action_size(self) -> int:
-        return self.base_env.action_size + len(self.epsilon_transitions)
-
-    @ property
-    def sys(self) -> brax.System:
-        return self.base_env.sys
-
-    def action_spec(self) -> specs.Array:
-        return specs.Array(shape=(self.action_size,), dtype=jp.float32)
-
-    def observation_spec(self) -> specs.Array:
-        return specs.Array(shape=(self.observation_size,), dtype=jp.float32)
+        next_pstate = ProductState(
+            env_state=next_env_state,
+            q=q_next,
+            frontier=new_frontier,
+            violated=violated,
+        )
+        obs = self._augment_obs(base_obs, q_next, new_frontier)
+        info = dict(base_info)
+        info.update({
+            "automata_state": q_next,
+            "accepting_hit": hit_frontier,
+            "in_sink": in_sink,
+            "entered_sink": entered_sink,
+            "cost": in_sink.astype(jnp.float32),
+            "episode_violated": violated,
+        })
+        return next_pstate, obs, reward, terminated, truncated, info
